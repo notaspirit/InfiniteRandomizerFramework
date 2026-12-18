@@ -16,14 +16,14 @@ class InfiniteRandomizerFrameworkNative : RED4ext::IScriptable
 {
 public:
     static void Initialize(RED4ext::IScriptable* aContext, RED4ext::CStackFrame* aFrame, RED4ext::CString* aOut,
-                          int64_t a4);
+                          const RED4ext::rtti::IType* a4);
     static void LoadFromDisk(RED4ext::IScriptable* aContext, RED4ext::CStackFrame* aFrame, RED4ext::CString* aOut,
-                      int64_t a4);
+                      const RED4ext::rtti::IType* a4);
     std::tuple<RED4ext::ResourcePath, RED4ext::CName>
     static GetRandomEntry(const RED4ext::ResourcePath &resourcePath,
                    const RED4ext::CName &appearance);
     static void OnSectorPostLoad(RED4ext::IScriptable* aContext, RED4ext::CStackFrame* aFrame, RED4ext::CString* aOut,
-                          int64_t a4);
+                          const RED4ext::rtti::IType* a4);
     RED4ext::CClass* GetNativeType();
 private:
     static inline bool m_initialized = false;

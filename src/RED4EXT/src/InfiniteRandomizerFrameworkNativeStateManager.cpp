@@ -19,7 +19,7 @@ namespace fs = std::filesystem;
 
 namespace InfiniteRandomizerFramework
 {
-    void InfiniteRandomizerFrameworkNative::Initialize(RED4ext::IScriptable *aContext, RED4ext::CStackFrame *aFrame, RED4ext::CString *aOut, int64_t a4) {
+    void InfiniteRandomizerFrameworkNative::Initialize(RED4ext::IScriptable *aContext, RED4ext::CStackFrame *aFrame, RED4ext::CString *aOut, const RED4ext::rtti::IType* a4) {
         aFrame->code++;
         if (m_initialized)
         {
@@ -38,7 +38,7 @@ namespace InfiniteRandomizerFramework
         RedLogger::Info("Initialized InfiniteRandomizerFramework Native");
     }
 
-    void InfiniteRandomizerFrameworkNative::LoadFromDisk(RED4ext::IScriptable* aContext, RED4ext::CStackFrame* aFrame, RED4ext::CString* aOut, int64_t a4)
+    void InfiniteRandomizerFrameworkNative::LoadFromDisk(RED4ext::IScriptable* aContext, RED4ext::CStackFrame* aFrame, RED4ext::CString* aOut, const RED4ext::rtti::IType* a4)
     {
         aFrame->code++;
         LoadFromDiskInternal();
