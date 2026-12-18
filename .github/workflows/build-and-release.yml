@@ -1,33 +1,148 @@
-name: Build and package
+name: Release
 
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Tag to use for the draft release (e.g. v1.2.0)"
+      version:
+        description: 'New version (semver, e.g. 1.2.0)'
         required: true
         type: string
+      changelog:
+        description: 'Changelog for this release (Markdown)'
+        required: true
+        type: string
+      publish_nexus:
+        description: 'Upload the release to NexusMods'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
 
+concurrency:
+  group: release
+  cancel-in-progress: false
+
 jobs:
-  build:
-    name: Build native plugin and package
+  release:
+    name: Bump, build and release
     runs-on: windows-latest
+
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      zip_name: ${{ steps.meta.outputs.zip_name }}
+
+    env:
+      INPUT_VERSION: ${{ inputs.version }}
+      INPUT_CHANGELOG: ${{ inputs.changelog }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
-      - name: Validate tag
+      - name: Validate input and prepare release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -ne 'branch') {
+            throw 'The Release workflow must be run from a branch.'
+          }
+
+          $version = $env:INPUT_VERSION
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Invalid version '$version'. Expected semver in X.Y.Z form (e.g. 1.2.0)."
+          }
+
+          if (-not ($env:INPUT_CHANGELOG.Trim())) {
+            throw 'Changelog must not be empty.'
+          }
+
+          if (git rev-parse -q --verify "refs/tags/v$version") {
+            throw "Tag v$version already exists. Refusing to release the same version twice."
+          }
+
+          $parts = $version.Split('.')
+          $zipName = "InfiniteRandomizerFramework_$($version.Replace('.', '-')).zip"
+
+          "RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+          "RELEASE_PARTS=$($parts -join ',')" >> $env:GITHUB_ENV
+          "RELEASE_TAG=v$version" >> $env:GITHUB_ENV
+          "RELEASE_ZIP_NAME=$zipName" >> $env:GITHUB_ENV
+          "RELEASE_ZIP_PATH=$env:GITHUB_WORKSPACE\$zipName" >> $env:GITHUB_ENV
+
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+
+          # rev-parse exits 1 when the tag is missing, which would fail the step
+          $global:LASTEXITCODE = 0
+
+      - name: Validate NexusMods settings
+        if: ${{ inputs.publish_nexus }}
         shell: pwsh
         env:
-          TAG: ${{ inputs.tag }}
+          NEXUS_API_KEY: ${{ secrets.NEXUSMODS_API_KEY }}
         run: |
-          if ($env:TAG -notmatch '^[A-Za-z0-9._+\-]+$') {
-            throw "Invalid tag '$env:TAG'. Only letters, digits, '.', '_', '+', and '-' are allowed."
+          if (-not $env:NEXUS_API_KEY) {
+            throw 'Secret NEXUSMODS_API_KEY is required to publish to NexusMods.'
           }
+
+      - name: Bump version in Main.cpp and CET init.lua
+        shell: pwsh
+        run: |
+          $major, $minor, $patch = $env:RELEASE_PARTS.Split(',')
+          $mainCpp = 'src/RED4EXT/src/Main.cpp'
+          $initLua = 'src/CET/bin/x64/plugins/cyber_engine_tweaks/mods/InfiniteRandomizerFramework/init.lua'
+
+          $mainPattern = 'aInfo->version\s*=\s*RED4EXT_V1_SEMVER\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)\s*;'
+          $mainContent = Get-Content -Raw -LiteralPath $mainCpp
+          if ($mainContent -notmatch $mainPattern) {
+            throw "Could not find the RED4EXT_V1_SEMVER version line in $mainCpp."
+          }
+          $mainUpdated = $mainContent -replace $mainPattern, "aInfo->version = RED4EXT_V1_SEMVER($major, $minor, $patch);"
+          Set-Content -NoNewline -LiteralPath $mainCpp -Value $mainUpdated
+
+          $initContent = Get-Content -Raw -LiteralPath $initLua
+
+          $initVersionPattern = '(?m)^(\s*version\s*=\s*")[^"]+("\s*,)'
+          if ($initContent -notmatch $initVersionPattern) {
+            throw "Could not find the version field in $initLua."
+          }
+          $initUpdated = $initContent -replace $initVersionPattern, "`${1}$env:RELEASE_VERSION`${2}"
+
+          $initCommentPattern = '(?m)^--- Version\s+.*$'
+          if ($initUpdated -match $initCommentPattern) {
+            $initUpdated = $initUpdated -replace $initCommentPattern, "--- Version $env:RELEASE_VERSION"
+          }
+
+          Set-Content -NoNewline -LiteralPath $initLua -Value $initUpdated
+
+          git diff -- $mainCpp $initLua
+
+      - name: Write CHANGELOG.md
+        shell: pwsh
+        run: |
+          $entry = "## [$env:RELEASE_VERSION] - $(Get-Date -Format 'yyyy-MM-dd')`n`n$($env:INPUT_CHANGELOG.Trim())`n`n"
+
+          Set-Content -NoNewline -LiteralPath 'release-notes.md' -Value $entry
+
+          $existing = ''
+          if (Test-Path -LiteralPath 'CHANGELOG.md') {
+            $existing = [string](Get-Content -Raw -LiteralPath 'CHANGELOG.md')
+          }
+
+          # Keep a top-level "# Changelog" heading above the new entry
+          $header = ''
+          if ($existing -match '\A# [^\r\n]*(\r?\n)*') {
+            $header = $Matches[0].TrimEnd() + "`n`n"
+            $existing = $existing.Substring($Matches[0].Length)
+          }
+
+          Set-Content -NoNewline -LiteralPath 'CHANGELOG.md' -Value ($header + $entry + $existing)
+
+          Get-Content -LiteralPath 'CHANGELOG.md' -TotalCount 20
 
       - name: Configure CMake (Release)
         run: >
@@ -39,63 +154,88 @@ jobs:
       - name: Build native plugin (Release)
         run: cmake --build build --config Release --target InfiniteRandomizerFrameworkNative --parallel
 
-      - name: Stage package contents
+      - name: Package mod archive
         shell: pwsh
         run: |
-          $stage = "stage"
-          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          $staging = Join-Path $env:RUNNER_TEMP 'irf-release'
+          if (Test-Path -LiteralPath $staging) {
+            Remove-Item -Recurse -Force -LiteralPath $staging
+          }
+          New-Item -ItemType Directory -Force -Path $staging | Out-Null
 
           # CET (Lua) and REDscript files go straight into the archive root.
-          Copy-Item -Path "src/CET/*" -Destination $stage -Recurse -Force
-          Copy-Item -Path "src/REDSCRIPT/*" -Destination $stage -Recurse -Force
+          Copy-Item -Path 'src/CET/*' -Destination $staging -Recurse -Force
+          Copy-Item -Path 'src/REDSCRIPT/*' -Destination $staging -Recurse -Force
 
           # RED4ext plugin DLL.
-          $pluginDll = "build/src/Release/InfiniteRandomizerFrameworkNative.dll"
-          if (-not (Test-Path $pluginDll)) {
+          $pluginDll = 'build/src/Release/InfiniteRandomizerFrameworkNative.dll'
+          if (-not (Test-Path -LiteralPath $pluginDll)) {
             throw "Expected build output not found: $pluginDll"
           }
 
-          $pluginDir = Join-Path $stage "red4ext/plugins/InfiniteRandomizerFramework"
+          $pluginDir = Join-Path $staging 'red4ext/plugins/InfiniteRandomizerFramework'
           New-Item -ItemType Directory -Force -Path $pluginDir | Out-Null
-          Copy-Item -Path $pluginDll -Destination $pluginDir -Force
+          Copy-Item -Force -LiteralPath $pluginDll -Destination $pluginDir
 
-      - name: Create zip archive
-        shell: pwsh
-        env:
-          TAG: ${{ inputs.tag }}
-        run: |
-          $zip = "InfiniteRandomizerFramework-$env:TAG.zip"
-          if (Test-Path $zip) { Remove-Item -Force $zip }
-          Compress-Archive -Path "stage/*" -DestinationPath $zip -Force
-          Write-Host "Created $zip"
-          Get-ChildItem -Recurse stage | Select-Object FullName
+          Compress-Archive -Path (Join-Path $staging '*') -DestinationPath $env:RELEASE_ZIP_PATH -CompressionLevel Optimal
 
-      - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+          Get-Item -LiteralPath $env:RELEASE_ZIP_PATH | Select-Object FullName, Length
+          Get-ChildItem -Recurse $staging | Select-Object FullName
+
+      - name: Upload archive for the NexusMods job
+        if: ${{ inputs.publish_nexus }}
+        uses: actions/upload-artifact@v7
         with:
-          name: InfiniteRandomizerFramework-${{ inputs.tag }}
-          path: InfiniteRandomizerFramework-${{ inputs.tag }}.zip
+          name: release-zip
+          path: ${{ env.RELEASE_ZIP_PATH }}
           if-no-files-found: error
 
-      - name: Create draft release
+      # Nothing is pushed until the build and packaging have succeeded
+      - name: Commit, tag and push
         shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
         run: |
-          $zip = "InfiniteRandomizerFramework-$env:TAG.zip"
+          $PSNativeCommandUseErrorActionPreference = $true
 
-          gh release view $env:TAG --json tagName 2>$null | Out-Null
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "Release $env:TAG already exists, updating it."
-            gh release upload $env:TAG $zip --clobber
-            gh release edit $env:TAG --draft --title $env:TAG
-          }
-          else {
-            gh release create $env:TAG $zip `
-              --draft `
-              --target $env:GITHUB_SHA `
-              --title $env:TAG `
-              --notes "Draft release for $env:TAG."
-          }
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add 'src/RED4EXT/src/Main.cpp' 'src/CET/bin/x64/plugins/cyber_engine_tweaks/mods/InfiniteRandomizerFramework/init.lua' 'CHANGELOG.md'
+          git commit -m "chore: release $env:RELEASE_TAG"
+          git tag $env:RELEASE_TAG
+          git push --atomic origin "HEAD:refs/heads/$env:GITHUB_REF_NAME" "refs/tags/$env:RELEASE_TAG"
+
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_VERSION }}
+          body_path: release-notes.md
+          files: ${{ env.RELEASE_ZIP_PATH }}
+          generate_release_notes: false
+          fail_on_unmatched_files: true
+
+  nexus:
+    name: Upload to NexusMods
+    needs: release
+    if: ${{ inputs.publish_nexus }}
+    runs-on: ubuntu-latest
+    permissions: {}
+
+    steps:
+      - name: Download release archive
+        uses: actions/download-artifact@v8
+        with:
+          name: release-zip
+
+      - name: Upload to NexusMods
+        uses: Nexus-Mods/upload-action@v1.0.0-beta.11
+        with:
+          api_key: ${{ secrets.NEXUSMODS_API_KEY }}
+          file_id: '2876389'
+          filename: ${{ needs.release.outputs.zip_name }}
+          version: ${{ needs.release.outputs.version }}
+          display_name: Infinite Randomizer Framework ${{ needs.release.outputs.version }}
+          description: Infinite Randomizer Framework ${{ needs.release.outputs.version }}
+          category: main
+          mod_id: '14315126021928'
+          changelog: ${{ inputs.changelog }}
+          update_mod_version: true
