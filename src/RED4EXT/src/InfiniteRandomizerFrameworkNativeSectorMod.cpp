@@ -54,7 +54,7 @@ InfiniteRandomizerFrameworkNative::GetRandomEntry(
     }
 }
 
-void InfiniteRandomizerFrameworkNative::OnSectorPostLoad(RED4ext::IScriptable *aContext, RED4ext::CStackFrame *aFrame, RED4ext::CString *aOut, int64_t a4) {
+void InfiniteRandomizerFrameworkNative::OnSectorPostLoad(RED4ext::IScriptable *aContext, RED4ext::CStackFrame *aFrame, RED4ext::CString *aOut, const RED4ext::rtti::IType* a4) {
     RED4ext::Handle<RED4ext::worldStreamingSector> sector;
     RED4ext::GetParameter(aFrame, &sector);
     aFrame->code++;
